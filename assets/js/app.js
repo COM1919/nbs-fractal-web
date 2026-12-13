@@ -32,8 +32,14 @@ const LAYOUTS = {
     fields: ['gap', 'split', 'floor'],
     gravity: true,
   },
+  cascade: {
+    name: '瀑布布局',
+    term: 'Cascade',
+    desc: '逐刻铺开的音墙，带声像与音量',
+    fields: ['floor'],
+  },
   torrent: {
-    name: '激流布局',
+    name: '洪流布局',
     term: 'Torrent',
     desc: '切片隧道，带声像与音量',
     fields: ['ticks', 'tracks', 'all_tracks'],
@@ -43,14 +49,15 @@ const LAYOUTS = {
     name: '抽头延迟线',
     term: 'Tapped',
     desc: '用抽头延迟线模拟 TEC',
-    fields: ['wrap', 'gap', 'floor', 'no_balance'],
+    fields: ['wrap', 'gap', 'max_gain', 'floor', 'no_balance'],
     needsTec: true,
+    wrap: 18,
   },
 };
 
 // 布局选择页的分组顺序
 const GROUPS = [
-  { label: '常用', types: ['compact', 'linear', 'linear_free', 'fishbone'] },
+  { label: '常用', types: ['compact', 'linear', 'linear_free', 'fishbone', 'cascade'] },
   { label: '其他', types: ['torrent'] },
   { label: '先要 TEC', types: ['tapped'] },
 ];
@@ -78,6 +85,7 @@ function defaultParams() {
     coarse: 0,
     wrap: 16,
     gap: 0,
+    max_gain: '',
     floor: 'none',
     layers: 3,
     rules: '',
@@ -101,30 +109,10 @@ function layoutSkeleton(type) {
   if (!blocks || !blocks.length) return '';
 
   // 等轴投影：x 向右下、z 向左下、y 向上。
-  // torrent 是竖直很高的隧道，按真实高度会自我遮挡，预览时压扁纵向以便看清轨道。
-  const yScale = type === 'torrent' ? 0.55 : 1;
+  // torrent 是竖直很高的隧道，按真实高度会自我遮挡，预览时压扁纵向以便看清全部轨道。
+  const yScale = type === 'torrent' ? 0.7 : 1;
   const project = (x, y, z) => [(x - z) * 0.866, (x + z) * 0.5 - y * yScale];
-  let source = blocks;
-  if (type === 'torrent') {
-    // torrent 是 176 条轨道的三维网格，整图缩略会糊成噪点；
-    // 只取功能方块最多的一个水平层，展示有规律的轨道排布。
-    const layer = new Map();
-    for (const [x, y, z, w, d, h, t] of blocks) {
-      if (t === 7 || t === 0) continue;
-      const key = Math.round(y + h / 2);
-      layer.set(key, (layer.get(key) || 0) + 1);
-    }
-    let bestY = 0;
-    let bestCount = -1;
-    for (const [y, count] of layer) {
-      if (count > bestCount) {
-        bestY = y;
-        bestCount = count;
-      }
-    }
-    const slab = blocks.filter(([x, y, z, w, d, h]) => Math.abs(y + h / 2 - bestY) <= 1.5);
-    if (slab.length) source = slab;
-  }
+  const source = blocks;
 
   // 数据格式：[x, y, z, w, d, h, type]
   const faces = [];
@@ -151,8 +139,9 @@ function layoutSkeleton(type) {
     const cy = y + h / 2;
     const cz = z + d / 2;
     const top = [project(x, y1, z), project(x1, y1, z), project(x1, y1, z1), project(x, y1, z1)];
-    if (t === 0 || t === 7) {
-      // 辅助方块与 barrier 支撑只画顶面：既省多边形，也避免小方块遮住功能方块
+    if (t === 0 || t === 7 || (type === 'torrent' && t === 2)) {
+      // 辅助方块、barrier 支撑与 torrent 的红石粉只画顶面：
+      // 既省多边形，也避免细碎侧面把整片轨道糊成噪点
       push(top, cx + y1 + cz, t, 'top');
       continue;
     }

@@ -168,7 +168,7 @@
                       <span class="layout-desc" x-text="typeDef(type).desc"></span>
                       <span class="layout-tags">
                         <span class="tag" x-show="typeDef(type).needsTec">得先分组</span>
-                        <span class="tag tag-warn" x-show="typeDef(type).experimental">还在试</span>
+                        <span class="tag tag-warn" x-show="typeDef(type).experimental">实验性</span>
                       </span>
                     </span>
                     <span class="layout-check" aria-hidden="true">
@@ -337,6 +337,16 @@
               <span class="setting-help">相邻行或轨道的方块间距，0 表示交错贴紧。</span>
             </label>
 
+            <label class="setting" x-show="hasField('max_gain')">
+              <span class="setting-label"><strong>单段抽头上限</strong><span class="term">Max gain</span></span>
+              <span class="setting-control">
+                <input class="input input-num" type="number" min="0"
+                       x-model="params.max_gain" :disabled="loading" placeholder="不限"
+                       autocomplete="off" data-form-type="other" data-lpignore="true">
+              </span>
+              <span class="setting-help">单个抽头最长增益（链格），留空表示不限。</span>
+            </label>
+
             <div class="setting" x-show="hasField('split')">
               <span class="setting-label"><strong>拆轨</strong><span class="term">Splitting</span></span>
               <span class="setting-control setting-stack">
@@ -381,7 +391,7 @@
           </div>
 
           <div class="note note-warn" x-show="typeDef(layout).experimental">
-            <strong>还在试</strong>
+            <strong>实验性</strong>
             <span>输出随时会变。问题报到
               <a href="https://github.com/omninbs/nbs-fractal-web/issues/new"
                  target="_blank" rel="noopener noreferrer">GitHub</a> 提一条。</span>

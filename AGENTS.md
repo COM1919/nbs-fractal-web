@@ -35,12 +35,12 @@
 
 上游仓库在 workspace 根**之外**，工具读不到，须走终端 `git -C ../nbs-fractal …` / `git -C ../rsnbs …`（**不要 `cd`**）。
 
-- `../nbs-fractal`：`Cargo.toml` 里是 **git 依赖**（`{ git = "https://github.com/omninbs/nbs-fractal" }`，无 rev 锁；实际锁定 rev 见 `Cargo.lock`）。本地 checkout 在分支 `main`，CLI 在 `src/bin/cli.rs`。当前对应 `f8876df`（v0.1.2）。
+- `../nbs-fractal`：`Cargo.toml` 里是 **git 依赖**（`{ git = "https://github.com/omninbs/nbs-fractal" }`，无 rev 锁；实际锁定 rev 见 `Cargo.lock`）。本地 checkout 在分支 `main`，CLI 在 `src/bin/cli.rs`。当前对应 `24f2b83`（v0.1.4-alpha）。
 - `../rsnbs`：**crates.io 依赖**（`rsnbs = "0.1.7"`，已解析到 `0.1.8`），分支 `main`。当前 `58f3c73`（tag `v0.1.8`）。
 
-`nbs-fractal` 的模块分工（大重构后）：`analysis`（把音符面分解成平移等价类）、`layout`（八种布局与通用组合子；`schematic` 模块已删除）。`Metadata` 现在由 `layout` 直接重导出（`nbs_fractal::layout::Metadata`），组合子在 `layout::compose`（如 `WithFloor`）；`BlockPos` / `BlockState` 由 crate 根重导出，来自 `litematica::knowledge::mc`。
+`nbs-fractal` 的模块分工：`analysis`（把音符面分解成平移等价类）、`layout`（八种布局与通用组合子）。`Metadata` 由 `layout` 直接重导出（`nbs_fractal::layout::Metadata`），组合子在 `layout::compose`（如 `WithFloorCombinator`）；`BlockPos` / `BlockState` 由 crate 根重导出，来自 `litematica::knowledge::mc`。上游另有 `copper` / `conveyor` 两个实验布局；web 只接 `compact` / `linear` / `fishbone` / `cascade` / `torrent` / `tapped`，**刻意不接** `copper` / `conveyor`。
 
-`Layout<Ctx = ()>` 是查询接口，方法名带 `*_with(pos, ctx)` 后缀（父级声明 `Ctx` 并向下传借用）；`()` 上下文的布局经 blanket impl 自动获得 `LayoutExt`，即无 `_with` 的普通查询加输出操作：`as_litematic(metadata, sink)` 是**流式**写（当前唯一出口，`as_rustmatica` 已删除）。组合子（`Arranged` / `Overlaid` / `Reverse` / `EvenlyArranged` / `Clipped` 等）的 `new` 多一个尾参 `ctx: &Ctx`，`Arranged` 的 `gap` 自 `0.1.2` 起允许负值（相邻项重叠）；web 各布局构造器仍收 `u32`；web 用的都是自带 ctx 的成品布局，构造时不传。`TorrentLayout::new(notes, tracks, omit_empty)` 已吸收原 `fill`（后者转私有）。
+`Layout` 是完整的查询与输出接口：`block_at` / `size` 是同一盒子的两个视图，`as_litematic(metadata, sink)` 是**流式**写（当前唯一出口）。查询不再传上下文（`LayoutExt`、`*_with` 与组合子的尾参 `ctx` 均已删除），共享内容由节点用 `Arc` 持有。布局统一吃 `Playable::new(notes, &song.layers)`：它在读取时按层折叠增益，并丢掉音符盒发不出的项（禁用层、零音量、生物头/自定义乐器、`f#3-f#5` 之外），web 必须传 `song.layers` 才能与 CLI 一致。当前签名：`TorrentLayout::new(notes, tracks, omit_empty)`、`TappedLayout::new(tecs, wrap, gap, max_gain, full_floor, balanced)`；tapped 的 scatter 间距下限为 4 rt。
 
 ## 3. HTTP 接口
 
@@ -51,11 +51,12 @@
 | 字段 | 含义 | 默认 |
 |---|---|---|
 | `file` | 输入 `.nbs`（`.tec.nbs` 同一个后缀，可直接喂 `tapped`） | 必填 |
-| `steps` | 管线，按顺序，逗号/空白分隔：`decompose` / `match` / `tapped` / `compact` / `linear` / `fishbone` / `torrent` | 无（必填） |
+| `steps` | 管线，按顺序，逗号/空白分隔：`decompose` / `match` / `tapped` / `compact` / `linear` / `fishbone` / `cascade` / `torrent` | 无（必填） |
 | `mode` | **旧字段**，仅在 `steps` 缺失时当单步管线 | `compact` |
 | `coarse` | compact 重复器延迟粗糙度 1-4（0 = 不限） | 0 |
-| `wrap` | 每行最大列数，0 = 不换行 | linear 0，其余 16 |
+| `wrap` | 每行最大列数，0 = 不换行 | linear 0，tapped 18，其余 16 |
 | `gap` | 相邻行/轨间距，0 = 交错 | 0 |
+| `max_gain` | tapped 单个抽头最长增益（链格），空 = 不限 | 空 |
 | `floor` | `none` / `full` / `gravity` | none |
 | `layers` | decompose 层数预算（TEC 数），0 = 不限 | 3 |
 | `rules` | match 偏移规则，每行一条，按非数字切分 | 空 |
@@ -73,21 +74,22 @@
 
 ## 4. 步骤管线与上游 CLI 对齐
 
-上游 CLI 的 8 个子命令作为**步骤**一一对应，语义完全一致；web 允许把它们串成管线（`plan_pipeline` 校验，非法管线在开流前返回 400）。
+上游 CLI 的各子命令（web 不接 `conveyor`）作为**步骤**一一对应，语义完全一致；web 允许把它们串成管线（`plan_pipeline` 校验，非法管线在开流前返回 400）。
 
 | 步骤 | 输出 | 专属参数 |
 |---|---|---|
 | `compact` | litematic | `coarse` |
 | `linear` | litematic | |
 | `fishbone` | litematic | `gap`（原生刻度，不 retick） |
+| `cascade` | litematic | |
 | `torrent` | litematic | `ticks` / `tracks` / `all_tracks` |
 | `decompose` | **NBS** | `layers` |
 | `match` | **NBS** | `rules` |
-| `tapped` | litematic | `no_balance` |
+| `tapped` | litematic | `max_gain` / `no_balance` |
 
 允许的管线形状只有四种：`[布局]`、`[decompose]` / `[match]`（导出中间 `.tec.nbs`）、`[decompose|match, tapped]`、`[tapped]`（输入已是分组 NBS）。
 
-`wrap` / `gap` / `floor` 只在出图的步骤上出现（`floor.gravity` 仅 `linear` / `fishbone`），前端由 `catalog[].fields` 按**步骤实例**声明显隐。
+`wrap` / `gap` / `floor` 只在出图的步骤上出现（`floor.gravity` 仅 `linear` / `fishbone`；`cascade` 只给 none / full），前端由 `catalog[].fields` 按**步骤实例**声明显隐。
 
 串联时中间段**不落盘**：`grouped_nbs` 把分组写进 `Vec<u8>` 再 `Song::parse` 回来。刻意不做「直接传 TEC 分组」的优化——`split_by_layer_gaps` 与逐组 rescale 的顺序是正确性关键（见下）。
 
@@ -106,9 +108,9 @@ NBS ──(按原始文件刻度匹配)──► TEC 分组
 
 匹配在**原始文件刻度**上进行，红石刻换算推迟到 tapped 阶段。第二段**必须**先切组再逐组 rescale：若先整体 rescale 再 `collect` 成 `Notes`，会按位置折叠，丢掉落在同一红石刻上的多重性（`K (+) S` 因子）。
 
-### 4.1 刻意偏离：`coarse < 4` 兜底
+### 4.1 刻意偏离：scatter < 4 rt 兜底
 
-上游 `layout/tapped.rs` 的 `Tap::new` 断言 scatter 最小间距 ≥ 8（即 `repeater_coarse >= 4`），否则 **panic**。web 侧仅把 `min_gap()` 为 `Some(gap)` 且 `gap < 8` 的分组**逐组**退回无偏移 TEC，避免整单失败；`min_gap() == None`（无 scatter）是合法情形，不触发。上游 CLI 在同输入下会 panic，行为不同是预期内的。
+上游 `layout/tapped.rs` 要求 TEC 的 scatter 最小间距 ≥ 4 rt（`TapTemplate::row` 与 `TappedLayout::new` 都会 **panic**）。web 侧仅把 `min_gap()` 为 `Some(gap)` 且 `gap < 4` 的分组**逐组**退回无偏移 TEC，避免整单失败；`min_gap() == None`（无 scatter）是合法情形，不触发。上游 CLI 在同输入下会 panic，行为不同是预期内的。
 
 上游 `decompose` 的粒度预算是 `redstone_step(&song, 8)`：先把它换算成**原始刻度**下的 `min_step`，再传给 `reuse_flow` / `plan_to_tecs`（上游 `89d44b6`）。web 的 `decompose_tecs` 已按同一逻辑跟进。tapped 侧的兜底仍保留，因为任意上传的 NBS 不经过这层过滤。
 
@@ -129,12 +131,12 @@ tapped 路径依赖 `spawn_blocking` 隔离上游 panic；开 abort 会杀掉整
 | `run_pipeline` | 依次执行：前段经 `grouped_nbs` 转 `Vec<u8>` 再解析回来，末段直接写 sink |
 | `grouped_nbs` | 分解结果编码成内存 `.tec.nbs` 字节 |
 | `parse_params` / `parse_num` / `parse_bool` / `parse_floor` / `parse_rules` / `parse_tracks` | 文本参数解析 |
-| `build_compact` / `build_linear` / `build_fishbone` / `build_torrent` | 直接构造布局，不经 TEC |
+| `build_compact` / `build_linear` / `build_fishbone` / `build_cascade` / `build_torrent` | 用 `Playable` 包住 `song.layers` 后直接构造布局，不经 TEC |
 | `decompose_tecs` | `redstone_step` 换算 `min_step` → `reuse_flow` → `plan_to_tecs`（吸收低于粒度的层回残差），返回分组 |
 | `match_tecs` | 按 `rules` 抽取得 TEC 分组 |
 | `build_decompose` / `build_match` | 取分组后写 NBS（末步为它们时，产物即 `.tec.nbs`） |
 | `write_tec_groups` | `concat` 打包到独立层、重置 `song.layers`，写 NBS 到 sink |
-| `build_tapped_mode` / `tapped_from_grouped` | tapped 核心：`split_by_layer_gaps` → 逐组 rescale → `restore` → `coarse < 4` 兜底 → `TappedLayout`（`balanced = !no_balance`） |
+| `build_tapped_mode` / `tapped_from_grouped` | tapped 核心：`split_by_layer_gaps` → 逐组 rescale → `restore` → `scatter < 4 rt` 兜底 → `TappedLayout`（`max_gain`、`balanced = !no_balance`） |
 | `build_schematic` | 按 `Floor` 包裹布局，`as_litematic` 流式写进 sink |
 | `terminal::relaunch_in_terminal` / `terminal::wait_for_enter` | 无终端时用本机终端模拟器重开自己；出错时在终端里暂停（`src/terminal.rs`） |
 | `ChannelWriter` / `stream_response` | 同步 writer → 有界 channel → HTTP 流 |
@@ -179,9 +181,9 @@ spawn_blocking ─► Layout::as_litematic(metadata, sink)
 - **步骤条**：`STRUCTURE_STEPS` / `TEC_STEPS` 定义步骤（`id` / `name` / `sub`）。结构页固定 5 步（歌曲 / 布局 / 参数 / 生成 / 检查），`tapped` 时在布局后插入第 3 步 TEC，共 6 步。`steps` getter 动态重建步骤条。
 - **可见性**：每个步骤是 `.panel > .step`，模板用 `x-show="isStep('id')"`；`canGo()` 守卫跳转（后续步骤要先选文件，预览要先有结果），步骤按钮同步 `disabled`。
 - **导航**：`go(id)` 切换步骤并写 `#<step id>`；`init()` 读取 hash 恢复步骤。上一步 / 下一步按钮都在各步骤的 `.actions` 里。
-- **布局骨架图**：布局卡片和侧栏用 `skeleton-data.js` 里的真实结构数据（`window.LAYOUT_SKELETONS`）做等轴投影，输出内联 SVG（`x-html="skeleton(type)"`），卡片下方带四色图例。数据由 `examples/` 里的工具从实际 NBS 生成：`trim_nbs` 裁剪到 300 tick（torrent 用 6 tick + `all_tracks`），服务端生成各布局 litematic，`extract_skeletons` 解析并输出方块盒（`[x,y,z,w,d,h,type]`，上限 1600 盒）。红石粉按 `north/south/east/west` 生成 0.1 高的连接臂（`up` 带爬升片），中继器/比较器为 1×1×0.1 扁平块，火把为细柱，台阶/楼梯/栅栏等按近似形状绘制；barrier 作为 `t7` 隧道骨架只画顶面。litematic 常用 barrier 当隐形支撑，提取时给保留下来的功能方块补灰色支撑块，避免骨架悬浮。渲染为实心不透明（顶面提亮、右面压暗），按面深度排序，仅玻璃类 20% 不透明度；torrent 预览取功能方块最密的 8 格区块裁剪 ±8 并压扁 y（0.55），避免整条稀疏轨道变成噪点。颜色：`t0` 辅助灰、`t1` 音符盒绿、`t2` 红石粉红、`t3` 中继器等深红、`t4` 火把桃色、`t5` 铜灯黄、`t6` 玻璃天蓝、`t7` barrier 深灰。重新生成：`cargo run -r --example trim_nbs -- <in.nbs> <out.nbs> 300`，启动服务后 curl 生成 litematic，再 `cargo run -r --example extract_skeletons -- compact=... > assets/js/skeleton-data.js`。
+- **布局骨架图**：布局卡片和侧栏用 `skeleton-data.js` 里的真实结构数据（`window.LAYOUT_SKELETONS`）做等轴投影，输出内联 SVG（`x-html="skeleton(type)"`），卡片下方带四色图例。数据由 `examples/` 里的工具从实际 NBS 生成：`trim_nbs` 裁剪到 300 tick（torrent 用 6 tick + `all_tracks`），服务端生成各布局 litematic，`extract_skeletons` 解析并输出方块盒（`[x,y,z,w,d,h,type]`，不设上限）。红石粉按 `north/south/east/west` 生成 0.1 高的连接臂（`up` 带爬升片），中继器/比较器为 1×1×0.1 扁平块，火把为细柱，台阶/楼梯/栅栏等按近似形状绘制；barrier 作为 `t7` 隧道骨架只画顶面。litematic 常用 barrier 当隐形支撑，提取时给保留下来的功能方块补灰色支撑块，避免骨架悬浮。渲染为实心不透明（顶面提亮、右面压暗），按面深度排序，仅玻璃类 20% 不透明度；torrent 预览展示全量切片（6 tick + `all_tracks`，9 片），把 y 压到 0.7，且红石粉只画顶面，避免细碎侧面把轨道糊成噪点。颜色：`t0` 辅助灰、`t1` 音符盒绿、`t2` 红石粉红、`t3` 中继器等深红、`t4` 火把桃色、`t5` 铜灯黄、`t6` 玻璃天蓝、`t7` barrier 深灰。重新生成：`cargo run -r --example trim_nbs -- <in.nbs> <out.nbs> 300`，启动服务后 curl 生成 litematic，再 `cargo run -r --example extract_skeletons -- compact=... cascade=... > assets/js/skeleton-data.js`。
 - **表单**：所有输入控件都带 `autocomplete="off"`（文本域再加 `data-form-type="other"` / `data-lpignore="true"`），避免浏览器自动填入。
-- **目录与参数**：`LAYOUTS` 的 `fields` 声明该布局用到的参数，模板用 `x-show="hasField('字段')"`；`collect()` 按管线平铺提交，`split` 伪字段展开成 `breaks` / `halves`（compact）或 `no_breaks`。
+- **目录与参数**：`LAYOUTS` 的 `fields` 声明该布局用到的参数，模板用 `x-show="hasField('字段')"`；`collect()` 按管线平铺提交，`split` 伪字段展开成 `breaks` / `halves`（compact）或 `no_breaks`。目录含 `cascade`（瀑布布局）与 tapped 的 `max_gain`；tapped 默认 `wrap = 18`，其余布局 16（linear 变体 0）。
 - **结构预览**：生成成功后自动 `go('preview')`，`parseLitematic` 解析 blobs → `buildBlockAtlas` 只为用到的方块请求 `/api/texture` → `VoxelViewer.setBlocks`；预览与下载共用同一份 blob。
 - **TEC 页**：三步（歌曲 / 分割方式 / 导出），自动分解或手动匹配，导出 `.tec.nbs`；`tapped` 的结构流程会在内部自动串联 TEC，不需要下载再上传。
 - 首屏：内联关键样式 + `.boot` 加载页（加载页样式**内联在 head**，不走 CSS，避免样式到达时闪烁），`x-cloak` 藏主界面，`init()` 里 `$nextTick` 后置 `ready` 触发淡入。

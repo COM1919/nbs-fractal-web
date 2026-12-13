@@ -7,13 +7,15 @@ use axum::body::{Body, Bytes};
 use axum::extract::Multipart;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use nbs_fractal::Playable;
 use nbs_fractal::analysis::reuse::{plan_to_tecs, reuse_flow};
 use nbs_fractal::analysis::{BoundedTec, TePlane, TransEqClass};
 use nbs_fractal::layout::Metadata;
-use nbs_fractal::layout::compose::WithFloor;
+use nbs_fractal::layout::cascade::CascadeLayout;
+use nbs_fractal::layout::compose::WithFloorCombinator;
 use nbs_fractal::layout::linear::{MultiLinearLayout, StackedLinearLayout};
 use nbs_fractal::layout::tapped::TappedLayout;
-use nbs_fractal::layout::{LayoutExt, torrent::TorrentLayout};
+use nbs_fractal::layout::{Layout, torrent::TorrentLayout};
 use nbs_fractal::layout::{compact::MultiCompactLayout, fishbone::MultiFishboneLayout};
 use rsnbs::note::{Note, NoteStreamExt, Notes, Tone};
 use rsnbs::song::{Layer, Song};
@@ -51,6 +53,7 @@ struct Params {
     wrap: usize,
     wrap_set: bool,
     gap: u32,
+    max_gain: Option<u32>,
     floor: String,
     layers: usize,
     rules: String,
@@ -74,6 +77,7 @@ impl Default for Params {
             wrap: 0,
             wrap_set: false,
             gap: 0,
+            max_gain: None,
             floor: String::new(),
             layers: 3,
             rules: String::new(),
@@ -110,6 +114,7 @@ struct BuildArgs {
     coarse: u32,
     wrap: usize,
     gap: u32,
+    max_gain: Option<u32>,
     floor: Floor,
     layers: usize,
     rules: String,
@@ -180,6 +185,7 @@ fn stage_of(name: &str) -> Option<Stage> {
         "compact" => Stage::Layout("compact"),
         "linear" => Stage::Layout("linear"),
         "fishbone" => Stage::Layout("fishbone"),
+        "cascade" => Stage::Layout("cascade"),
         "torrent" => Stage::Layout("torrent"),
         _ => return None,
     })
@@ -256,6 +262,7 @@ pub async fn generate(multipart: Multipart) -> Response {
         coarse: params.coarse,
         wrap: params.wrap,
         gap: params.gap,
+        max_gain: params.max_gain,
         floor: parse_floor(&params.floor),
         layers: params.layers,
         rules: params.rules,
@@ -280,6 +287,7 @@ pub async fn generate(multipart: Multipart) -> Response {
         coarse = args.coarse,
         wrap = args.wrap,
         gap = args.gap,
+        max_gain = ?args.max_gain,
         floor = ?args.floor,
         layers = args.layers,
         ticks = ?args.ticks,
@@ -379,6 +387,8 @@ async fn parse_params(multipart: Multipart) -> Params {
             p.set_wrap(field.text().await.unwrap_or_default());
         } else if name == "gap" {
             p.gap = parse_num(field.text().await.unwrap_or_default(), 0);
+        } else if name == "max_gain" {
+            p.max_gain = field.text().await.unwrap_or_default().trim().parse().ok();
         } else if name == "floor" {
             p.floor = field.text().await.unwrap_or_default();
         } else if name == "layers" {
@@ -413,6 +423,7 @@ async fn parse_params(multipart: Multipart) -> Params {
     if !p.wrap_set {
         p.wrap = match p.steps.last().map(String::as_str) {
             Some("linear") => 0,
+            Some("tapped") => 18,
             _ => 16,
         };
     }
@@ -509,7 +520,7 @@ impl Drop for ChannelWriter {
 }
 
 /// 按 Floor 模式包裹布局，流式写进 `sink`（与 CLI 的 write_schematic 一致）
-fn build_schematic<L: LayoutExt, W: Write>(
+fn build_schematic<L: Layout, W: Write>(
     layout: L,
     floor: Floor,
     description: String,
@@ -524,13 +535,14 @@ fn build_schematic<L: LayoutExt, W: Write>(
     };
     match floor {
         Floor::None => layout.as_litematic(metadata, sink),
-        _ => WithFloor::new(layout, floor.full()).as_litematic(metadata, sink),
+        _ => WithFloorCombinator::new(layout, floor.full()).as_litematic(metadata, sink),
     }
     .map_err(|e| format!("Failed to write litematic: {e}"))
 }
 
 /// Compact 模式：按需分组，每组拆成 redstone 轨道的紧凑布局（与 CLI 一致）
 fn build_compact<W: Write>(song: Song, args: BuildArgs, sink: W) -> Result<(), String> {
+    let layers = &song.layers;
     let tempo = song.header.tempo;
     let coarse = NonZero::new(args.coarse);
     let groups = match args.breaks {
@@ -539,7 +551,8 @@ fn build_compact<W: Write>(song: Song, args: BuildArgs, sink: W) -> Result<(), S
     };
     let tracks = groups
         .into_iter()
-        .flat_map(|group| compact_lines(group, tempo, args.halves, coarse));
+        .flat_map(|group| compact_lines(group, tempo, args.halves, coarse))
+        .map(|(notes, coarse)| (Playable::new(notes, layers), coarse));
     let layout =
         MultiCompactLayout::new(tracks, NonZero::new(args.wrap), args.gap, args.floor.full());
     let description = format!("Sectional from {}", args.name);
@@ -555,11 +568,10 @@ fn compact_lines(
     tempo: f32,
     halves: bool,
     coarse: Option<NonZero<Tick>>,
-) -> impl Iterator<Item = (Vec<(Tick, Note)>, Option<NonZero<Tick>>)> {
+) -> impl Iterator<Item = (Vec<(Position, Note)>, Option<NonZero<Tick>>)> {
     let rate = if halves { 20 } else { 10 };
     let notes = group.rescale_to_tick_rate(tempo, rate);
-    let notes = notes.map(|(pos, note)| (pos.into_tick(), note));
-    let lines: Vec<Vec<(Tick, Note)>> = match halves {
+    let lines: Vec<Vec<(Position, Note)>> = match halves {
         true => split_halves(notes),
         false => vec![notes.collect()],
     };
@@ -570,25 +582,29 @@ fn compact_lines(
 }
 
 /// 按游戏刻奇偶把音符流拆到两条 redstone 轨道上
-fn split_halves<I, T>(notes: I) -> Vec<Vec<(Tick, T)>>
+fn split_halves<I, A, T>(notes: I) -> Vec<Vec<(A, T)>>
 where
-    I: IntoIterator<Item = (Tick, T)>,
+    I: IntoIterator<Item = (A, T)>,
+    A: TimeAnchor,
 {
-    let mut lines: [Vec<(Tick, T)>; 2] = Default::default();
-    for (tick, note) in notes {
-        lines[(tick % 2) as usize].push((tick / 2, note));
+    let mut lines: [Vec<(A, T)>; 2] = Default::default();
+    for (anchor, note) in notes {
+        let tick = anchor.into_tick();
+        lines[(tick % 2) as usize].push((anchor.with_tick(tick / 2), note));
     }
     lines.into_iter().collect()
 }
 
 /// Linear 模式：默认按层间距切分（`no_breaks` 时保持单轨），再按 3 层一组拆分
 fn build_linear<W: Write>(song: Song, args: BuildArgs, sink: W) -> Result<(), String> {
+    let layers = &song.layers;
     let notes: Notes = song.notes.rescale_to_game_tick(song.header.tempo).collect();
     let song_length = notes.tick_count();
     let tracks: Vec<Notes> = match args.no_breaks {
         true => vec![notes],
         false => notes.split_by_layer_gaps(),
     };
+    let tracks = tracks.into_iter().map(|notes| Playable::new(notes, layers));
     let description = format!("Sectional from {}", args.name);
     if let Some(wrap) = NonZero::new(args.wrap) {
         let layout =
@@ -602,9 +618,11 @@ fn build_linear<W: Write>(song: Song, args: BuildArgs, sink: W) -> Result<(), St
 
 /// Torrent 模式：整个隧道按刻逐片铺出（可选只保留前 N 刻、自定义轨道，与 CLI 一致）
 fn build_torrent<W: Write>(song: Song, args: BuildArgs, sink: W) -> Result<(), String> {
+    let layers = &song.layers;
     let limit = args.ticks.unwrap_or(u32::MAX);
     let notes = song
-        .resolved_notes()
+        .notes
+        .into_iter()
         .filter(|(pos, _)| pos.into_tick() < limit);
     let tracks = parse_tracks(&args.tracks)?;
     let tracks = if tracks.is_empty() {
@@ -612,9 +630,17 @@ fn build_torrent<W: Write>(song: Song, args: BuildArgs, sink: W) -> Result<(), S
     } else {
         tracks
     };
-    let layout = TorrentLayout::new(notes, tracks, !args.all_tracks);
+    let layout = TorrentLayout::new(Playable::new(notes, layers), tracks, !args.all_tracks);
     let description = format!("Torrent from {}", args.name);
     build_schematic(layout, Floor::None, description, sink)
+}
+
+/// Cascade 模式：逐刻铺开成一行墙，带声像与音量（与 CLI 一致）
+fn build_cascade<W: Write>(song: Song, args: BuildArgs, sink: W) -> Result<(), String> {
+    let layers = &song.layers;
+    let layout = CascadeLayout::new(Playable::new(song.notes, layers));
+    let description = format!("Cascade from {}", args.name);
+    build_schematic(layout, args.floor, description, sink)
 }
 
 /// 解析轨道中心：每行一个，按非数字但符号除外切分，坐标相对轴（东为负 x、上为正 y），与 CLI 的 `--track` 一致
@@ -640,12 +666,14 @@ fn parse_tracks(text: &str) -> Result<Vec<(i32, i32)>, String> {
 
 /// Fishbone 模式：以原生刻度直接投影鱼骨布局（不 retick，与上游一致）
 fn build_fishbone<W: Write>(song: Song, args: BuildArgs, sink: W) -> Result<(), String> {
+    let layers = &song.layers;
     let notes: Notes = song.notes;
     let song_length = notes.tick_count();
     let tracks: Vec<Notes> = match args.no_breaks {
         true => vec![notes],
         false => notes.split_by_layer_gaps(),
     };
+    let tracks = tracks.into_iter().map(|notes| Playable::new(notes, layers));
     let layout = MultiFishboneLayout::new(tracks, args.gap, song_length);
     let description = format!("Fishbone from {}", args.name);
     build_schematic(layout, args.floor, description, sink)
@@ -797,6 +825,7 @@ fn run_pipeline<W: Write>(
         Stage::Layout(name) => match name {
             "linear" => build_linear(song, args, sink),
             "fishbone" => build_fishbone(song, args, sink),
+            "cascade" => build_cascade(song, args, sink),
             "torrent" => build_torrent(song, args, sink),
             _ => build_compact(song, args, sink),
         },
@@ -846,13 +875,13 @@ fn tapped_from_grouped<W: Write>(
         })
         .collect();
 
-    // 上游 tapped 的硬约束：scatter 最小间距 < 8（repeater coarse < 4）无法布线。
+    // 上游 tapped 的硬约束：scatter 最小间距 < 4（rt）无法布线。
     // 这类分组逐组退回无偏移 TEC（不压缩复用），避免整单失败（上游 CLI 在此会 panic）。
     // 注意 `min_gap() == None`（无 scatter，即无重复模式）是合法情形，照常布线。
     let wired: Vec<BoundedTec<Tone>> = restored
         .into_iter()
         .map(|tec| match tec.min_gap() {
-            Some(gap) if gap < 8 => {
+            Some(gap) if gap < 4 => {
                 let plane = tec.into_inner().expand();
                 BoundedTec::new(TransEqClass::new(BTreeSet::new(), plane))
             }
@@ -864,6 +893,7 @@ fn tapped_from_grouped<W: Write>(
         wired,
         NonZero::new(args.wrap),
         args.gap,
+        args.max_gain,
         args.floor.full(),
         !args.no_balance,
     );
