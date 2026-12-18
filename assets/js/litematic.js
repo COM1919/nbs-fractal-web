@@ -217,21 +217,73 @@
         { sx, sy, sz, dx: dx || 0, dy: dy || 0, dz: dz || 0, tile: indexOf(name), rot: rot || 0 },
       ];
       if (id === 'redstone_wire') {
-        const on = (key) => props[key] && props[key] !== 'none';
-        const ew = on('east') || on('west');
-        const ns = on('north') || on('south');
-        const part = (tileName, rot) => ({
-          sx: 1, sy: 0.0625, sz: 1, dx: 0, dy: 0, dz: 0, tile: indexOf(tileName), rot,
-        });
-        if (!ew && !ns) return [part('minecraft:redstone_dust_dot', 0)];
+        const h = 0.015625; // 红石粉薄片厚度（原版是贴近地面的平面）
+        const state = {};
+        for (const key of ['north', 'east', 'south', 'west']) {
+          state[key] = props[key] && props[key] !== 'none' ? props[key] : 'none';
+        }
+        const lineTile = indexOf('minecraft:redstone_dust_line0');
         const parts = [];
-        if (ns) parts.push(part(name, 0));
-        if (ew) parts.push(part(name, 1));
+        const arm = (dx, dz, sx, sz, rot) => ({
+          sx, sy: h, sz, dx, dy: 0, dz, tile: lineTile, rot,
+        });
+        const ramp = (dx, dz, sx, sz) => ({
+          sx, sy: 1, sz, dx, dy: 0, dz, tile: lineTile, rot: 0,
+        });
+        const n = state.north !== 'none', e = state.east !== 'none';
+        const s = state.south !== 'none', w = state.west !== 'none';
+        // 原版在孤立点、拐角、T 形和十字的中心叠一层点状纹理
+        const corner = (n && e) || (e && s) || (s && w) || (w && n);
+        if ((!n && !e && !s && !w) || corner) {
+          parts.push({
+            sx: 1, sy: h, sz: 1, dx: 0, dy: 0, dz: 0,
+            tile: indexOf('minecraft:redstone_dust_dot'), rot: 0,
+          });
+        }
+        if (n) parts.push(arm(0, 0, 1, 0.5, 0));
+        if (s) parts.push(arm(0, 0.5, 1, 0.5, 0));
+        if (w) parts.push(arm(0, 0, 0.5, 1, 1));
+        if (e) parts.push(arm(0.5, 0, 0.5, 1, 1));
+        // 高差一格：在连接侧立一块斜面，接上高一层的粉
+        if (state.north === 'up') parts.push(ramp(0, 0, 1, 0.02));
+        if (state.south === 'up') parts.push(ramp(0, 0.98, 1, 0.02));
+        if (state.west === 'up') parts.push(ramp(0, 0, 0.02, 1));
+        if (state.east === 'up') parts.push(ramp(0.98, 0, 0.02, 1));
         return parts;
       }
       if (id === 'repeater' || id === 'comparator') {
-        const rot = { east: 1, south: 2, west: 3 }[props.facing] || 0;
-        return box(1, 0.125, 1, 0, 0, 0, rot);
+        // 模型默认朝南（y=0）；朝西/北/东分别旋转 90/180/270 度
+        const rot = { west: 1, north: 2, east: 3 }[props.facing] || 0;
+        const turn = (x, z) => {
+          const a = x - 0.5, b = z - 0.5;
+          let rx, rz;
+          if (rot === 1) { rx = -b; rz = a; }
+          else if (rot === 2) { rx = -a; rz = -b; }
+          else if (rot === 3) { rx = b; rz = -a; }
+          else { rx = a; rz = b; }
+          return [rx + 0.5, rz + 0.5];
+        };
+        const parts = [{
+          sx: 1, sy: 0.125, sz: 1, dx: 0, dy: 0, dz: 0, tile: indexOf(name), rot,
+        }];
+        const rodTile = indexOf(
+          props.powered === 'true' ? 'minecraft:repeater_rod_on' : 'minecraft:repeater_rod_off'
+        );
+        const addRod = (x0, x1, z0, z1, y0, y1) => {
+          const [cx, cz] = turn((x0 + x1) / 2, (z0 + z1) / 2);
+          let w = x1 - x0, d = z1 - z0;
+          if (rot === 1 || rot === 3) [w, d] = [d, w];
+          parts.push({ sx: w, sy: y1 - y0, sz: d, dx: cx - w / 2, dy: y0, dz: cz - d / 2, tile: rodTile, rot: 0 });
+        };
+        if (id === 'repeater') {
+          addRod(7 / 16, 9 / 16, 2 / 16, 4 / 16, 2 / 16, 7 / 16);
+          addRod(7 / 16, 9 / 16, 6 / 16, 8 / 16, 2 / 16, 7 / 16);
+        } else {
+          addRod(4 / 16, 6 / 16, 11 / 16, 13 / 16, 2 / 16, 7 / 16);
+          addRod(10 / 16, 12 / 16, 11 / 16, 13 / 16, 2 / 16, 7 / 16);
+          addRod(7 / 16, 9 / 16, 2 / 16, 4 / 16, 2 / 16, 5 / 16);
+        }
+        return parts;
       }
       if (id === 'redstone_torch') return box(0.5, 0.9, 0.5, 0.25, 0, 0.25, 0);
       if (id === 'redstone_wall_torch') return box(0.5, 0.9, 0.5, 0.25, 0.15, 0.25, 0);

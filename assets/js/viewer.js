@@ -18,8 +18,8 @@
   vec2 faceUv(vec3 p, vec3 n) {
     if (n.x > 0.5) return vec2(p.z, p.y);
     if (n.x < -0.5) return vec2(1.0 - p.z, p.y);
-    if (n.y > 0.5) return vec2(p.x, p.z);
-    if (n.y < -0.5) return vec2(p.x, 1.0 - p.z);
+    if (n.y > 0.5) return vec2(p.x, 1.0 - p.z);
+    if (n.y < -0.5) return vec2(p.x, p.z);
     if (n.z > 0.5) return vec2(p.x, p.y);
     return vec2(1.0 - p.x, p.y);
   }
@@ -28,8 +28,8 @@
     vNormal = aNormal;
     vec2 local = faceUv(aPos, aNormal);
     // 按朝向旋转 UV：红石粉连接方向、中继器朝向靠它对齐
-    if (iRot > 2.5) local = vec2(1.0 - local.x, 1.0 - local.y);
-    else if (iRot > 1.5) local = vec2(1.0 - local.y, local.x);
+    if (iRot > 2.5) local = vec2(1.0 - local.y, local.x);
+    else if (iRot > 1.5) local = vec2(1.0 - local.x, 1.0 - local.y);
     else if (iRot > 0.5) local = vec2(local.y, 1.0 - local.x);
     float col = mod(iTile, uAtlasGrid.x);
     float row = floor(iTile / uAtlasGrid.x);

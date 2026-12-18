@@ -5,8 +5,14 @@
 
   const CELL = 16;
   const COLS = 16;
+  // 中继器/比较器的红石火把杆子：用纯色小块代替，避免整张火把贴图被压缩进小柱
+  const RODS = {
+    'minecraft:repeater_rod_on': [230, 34, 34],
+    'minecraft:repeater_rod_off': [112, 20, 20],
+  };
 
   async function fetchTexture(name) {
+    if (RODS[name]) return null;
     try {
       const res = await fetch('./api/texture?block=' + encodeURIComponent(name));
       if (!res.ok) return null;
@@ -28,12 +34,17 @@
     for (let i = 0; i < names.length; i++) {
       const x = (i % COLS) * CELL;
       const y = Math.floor(i / COLS) * CELL;
+      const rod = RODS[names[i]];
+      if (rod) {
+        ctx.fillStyle = `rgb(${rod[0]},${rod[1]},${rod[2]})`;
+        ctx.fillRect(x, y, CELL, CELL);
+        continue;
+      }
       const id = names[i].replace(/^minecraft:/, '');
       // 红石粉与火把靠透明轮廓成形，不能垫实色底；红石粉纹理本身就是灰白的，需染红
-      const cutout =
-        id === 'redstone_wire' || id === 'redstone_dust_dot' ||
-        id === 'redstone_torch' || id === 'redstone_wall_torch';
-      const tint = id === 'redstone_wire' || id === 'redstone_dust_dot' ? [1, 0.14, 0.14] : null;
+      const dust = id === 'redstone_wire' || id.startsWith('redstone_dust_');
+      const cutout = dust || id === 'redstone_torch' || id === 'redstone_wall_torch';
+      const tint = dust ? [1, 0.14, 0.14] : null;
       const image = images[i];
       const [r, g, b] = colors[i] || [0.5, 0.5, 0.5];
       if (!cutout || !image) {
