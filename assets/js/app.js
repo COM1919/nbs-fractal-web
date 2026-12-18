@@ -493,14 +493,18 @@ function app() {
             if (this.viewer) {
               this.viewer.setAtlas(atlas.bitmap, atlas.cols, atlas.rows);
               atlas.bitmap.close?.();
-              const instances = new Float32Array(data.count * 4);
+              const instances = new Float32Array(data.count * 8);
               for (let i = 0; i < data.count; i++) {
                 const p = i * 3;
-                const o = i * 4;
+                const o = i * 8;
                 instances[o] = data.positions[p];
                 instances[o + 1] = data.positions[p + 1];
                 instances[o + 2] = data.positions[p + 2];
                 instances[o + 3] = data.tiles[i];
+                instances[o + 4] = data.scales[p];
+                instances[o + 5] = data.scales[p + 1];
+                instances[o + 6] = data.scales[p + 2];
+                instances[o + 7] = data.rots[i];
               }
               this.viewer.setBlocks(instances, data.count, data.size);
             }

@@ -196,7 +196,9 @@
     let sampled = 0;
     let approximate = false;
     const positions = []; // x,y,z
+    const scales = []; // sx,sy,sz
     const tiles = []; // 命名方块的下标
+    const rots = []; // 绕竖直轴的 UV 旋转，0-3 个 90 度
     const names = []; // 用到的方块 id（去属性、去重）
     const colors = []; // 每个名字对应的兜底颜色
     const nameIndex = new Map();
@@ -207,6 +209,33 @@
       names.push(name);
       colors.push(stateColor(name));
       return index;
+    };
+    // 把方块拆成若干「薄片 / 小柱」实例，返回相对单元格的偏移、缩放、纹理与旋转
+    const partsFor = (name, props) => {
+      const id = name.replace(/^minecraft:/, '');
+      const box = (sx, sy, sz, dx, dy, dz, rot) => [
+        { sx, sy, sz, dx: dx || 0, dy: dy || 0, dz: dz || 0, tile: indexOf(name), rot: rot || 0 },
+      ];
+      if (id === 'redstone_wire') {
+        const on = (key) => props[key] && props[key] !== 'none';
+        const ew = on('east') || on('west');
+        const ns = on('north') || on('south');
+        const part = (tileName, rot) => ({
+          sx: 1, sy: 0.0625, sz: 1, dx: 0, dy: 0, dz: 0, tile: indexOf(tileName), rot,
+        });
+        if (!ew && !ns) return [part('minecraft:redstone_dust_dot', 0)];
+        const parts = [];
+        if (ns) parts.push(part(name, 0));
+        if (ew) parts.push(part(name, 1));
+        return parts;
+      }
+      if (id === 'repeater' || id === 'comparator') {
+        const rot = { east: 1, south: 2, west: 3 }[props.facing] || 0;
+        return box(1, 0.125, 1, 0, 0, 0, rot);
+      }
+      if (id === 'redstone_torch') return box(0.5, 0.9, 0.5, 0.25, 0, 0.25, 0);
+      if (id === 'redstone_wall_torch') return box(0.5, 0.9, 0.5, 0.25, 0.15, 0.25, 0);
+      return box(1, 1, 1, 0, 0, 0, 0);
     };
     const rnd = (() => { let s = 1234567; return () => (s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff; })();
     const size = [0, 0, 0];
@@ -226,7 +255,8 @@
       const palette = region.BlockStatePalette.map((entry) => {
         const name = (entry.Name || 'minecraft:air').split('[')[0];
         const air = /(^|:)air$|cave_air|void_air|(^|:)barrier$|(^|:)light$|structure_void/.test(name);
-        return { air, tile: air ? -1 : indexOf(name) };
+        if (air) return { air: true };
+        return { air: false, parts: partsFor(name, entry.Properties || {}) };
       });
       const bits = Math.max(2, Math.ceil(Math.log2(Math.max(1, palette.length))));
       const read = bitReader(region.BlockStates.start, region.BlockStates.len, buffer, bits);
@@ -246,11 +276,25 @@
           const rest = Math.floor(i / sx);
           const z = rest % sz;
           const y = Math.floor(rest / sz);
-          const base = slot * 3;
-          positions[base] = x + px;
-          positions[base + 1] = y + py;
-          positions[base + 2] = z + pz;
-          tiles[slot] = entry.tile;
+          for (let pi = 0; pi < entry.parts.length; pi++) {
+            const part = entry.parts[pi];
+            let idx = slot;
+            if (pi > 0) {
+              // 同一格需要多片（如红石粉拐角）时追加实例，超出上限就丢掉
+              if (sampled >= MAX_BLOCKS) continue;
+              idx = sampled;
+              sampled++;
+            }
+            const base = idx * 3;
+            positions[base] = x + px + part.dx;
+            positions[base + 1] = y + py + part.dy;
+            positions[base + 2] = z + pz + part.dz;
+            scales[base] = part.sx;
+            scales[base + 1] = part.sy;
+            scales[base + 2] = part.sz;
+            tiles[idx] = part.tile;
+            rots[idx] = part.rot;
+          }
         }
       }
       if (step > 1) total = Math.round(total * step);
@@ -265,7 +309,9 @@
       names,
       colors,
       positions: new Float32Array(positions.slice(0, sampled * 3)),
+      scales: new Float32Array(scales.slice(0, sampled * 3)),
       tiles: new Uint16Array(tiles.slice(0, sampled)),
+      rots: new Float32Array(rots.slice(0, sampled)),
     };
   }
 

@@ -9,6 +9,8 @@
   layout(location=1) in vec3 aNormal;
   layout(location=2) in vec3 iOffset;
   layout(location=3) in float iTile;
+  layout(location=4) in vec3 iScale;
+  layout(location=5) in float iRot;
   uniform mat4 uViewProj;
   uniform vec2 uAtlasGrid;
   out vec3 vNormal;
@@ -22,14 +24,18 @@
     return vec2(1.0 - p.x, p.y);
   }
   void main() {
-    gl_Position = uViewProj * vec4(aPos + iOffset, 1.0);
+    gl_Position = uViewProj * vec4(iOffset + aPos * iScale, 1.0);
     vNormal = aNormal;
     vec2 local = faceUv(aPos, aNormal);
+    // 按朝向旋转 UV：红石粉连接方向、中继器朝向靠它对齐
+    if (iRot > 2.5) local = vec2(1.0 - local.x, 1.0 - local.y);
+    else if (iRot > 1.5) local = vec2(1.0 - local.y, local.x);
+    else if (iRot > 0.5) local = vec2(local.y, 1.0 - local.x);
     float col = mod(iTile, uAtlasGrid.x);
     float row = floor(iTile / uAtlasGrid.x);
-    // 图集上传时做了 Y 翻转，行号从下往上排
+    // 图集不翻转上传：图片第 0 行对应纹理 v=0，所以按行号正向取，局部 y 反向保持纹理正立
     vUv = vec2((col + local.x) / uAtlasGrid.x,
-               (uAtlasGrid.y - 1.0 - row + local.y) / uAtlasGrid.y);
+               (row + 1.0 - local.y) / uAtlasGrid.y);
   }`;
 
   const FRAG = `#version 300 es
@@ -41,6 +47,7 @@
   out vec4 outColor;
   void main() {
     vec4 tex = texture(uAtlas, vUv);
+    if (tex.a < 0.05) discard;
     // 按朝向做 Minecraft 风格固定明暗：顶面最亮，底面最暗
     float light = 0.6;
     if (vNormal.y > 0.5) {
@@ -52,7 +59,7 @@
     } else {
       light = 0.65;
     }
-    outColor = vec4(tex.rgb * light, 1.0);
+    outColor = vec4(tex.rgb * light, tex.a);
   }`;
 
   function perspective(fovy, aspect, near, far) {
@@ -193,12 +200,19 @@
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
       this.instanceBuffer = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
+      // 每个实例 8 个 float：位置 3 + 图块 1 + 缩放 3 + 旋转 1
       gl.enableVertexAttribArray(2);
-      gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 16, 0);
+      gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 32, 0);
       gl.vertexAttribDivisor(2, 1);
       gl.enableVertexAttribArray(3);
-      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 16, 12);
+      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 32, 12);
       gl.vertexAttribDivisor(3, 1);
+      gl.enableVertexAttribArray(4);
+      gl.vertexAttribPointer(4, 3, gl.FLOAT, false, 32, 16);
+      gl.vertexAttribDivisor(4, 1);
+      gl.enableVertexAttribArray(5);
+      gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 32, 28);
+      gl.vertexAttribDivisor(5, 1);
       gl.bindVertexArray(null);
     }
 
@@ -284,9 +298,8 @@
       const gl = this.gl;
       if (!this.atlas) this.atlas = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, this.atlas);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      // 不依赖 UNPACK_FLIP_Y_WEBGL：部分浏览器对 ImageBitmap 会忽略它，UV 在着色器里直接按行号算
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -365,6 +378,8 @@
       const matrix = multiply(proj, view);
       gl.enable(gl.DEPTH_TEST);
       gl.disable(gl.CULL_FACE);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.useProgram(this.program);
       gl.uniformMatrix4fv(this.uViewProj, false, matrix);
       gl.uniform3f(this.uLight, 0.45, 0.85, 0.35);

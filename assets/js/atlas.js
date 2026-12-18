@@ -28,14 +28,33 @@
     for (let i = 0; i < names.length; i++) {
       const x = (i % COLS) * CELL;
       const y = Math.floor(i / COLS) * CELL;
-      const [r, g, b] = colors[i] || [0.5, 0.5, 0.5];
-      // 先铺一层压暗的底色，半透明纹理也有背景可叠
-      ctx.fillStyle = `rgb(${Math.round(r * 170)},${Math.round(g * 170)},${Math.round(b * 170)})`;
-      ctx.fillRect(x, y, CELL, CELL);
+      const id = names[i].replace(/^minecraft:/, '');
+      // 红石粉与火把靠透明轮廓成形，不能垫实色底；红石粉纹理本身就是灰白的，需染红
+      const cutout =
+        id === 'redstone_wire' || id === 'redstone_dust_dot' ||
+        id === 'redstone_torch' || id === 'redstone_wall_torch';
+      const tint = id === 'redstone_wire' || id === 'redstone_dust_dot' ? [1, 0.14, 0.14] : null;
       const image = images[i];
+      const [r, g, b] = colors[i] || [0.5, 0.5, 0.5];
+      if (!cutout || !image) {
+        // 先铺一层压暗的底色，半透明纹理也有背景可叠
+        ctx.fillStyle = `rgb(${Math.round(r * 170)},${Math.round(g * 170)},${Math.round(b * 170)})`;
+        ctx.fillRect(x, y, CELL, CELL);
+      }
       if (image) {
         ctx.drawImage(image, x, y, CELL, CELL);
         image.close?.();
+        if (tint) {
+          const data = ctx.getImageData(x, y, CELL, CELL);
+          const px = data.data;
+          for (let k = 0; k < px.length; k += 4) {
+            if (!px[k + 3]) continue;
+            px[k] = Math.round(px[k] * tint[0]);
+            px[k + 1] = Math.round(px[k + 1] * tint[1]);
+            px[k + 2] = Math.round(px[k + 2] * tint[2]);
+          }
+          ctx.putImageData(data, x, y);
+        }
       } else {
         // 没有纹理时加一个内框，和正常材质区分开
         ctx.fillStyle = 'rgba(255, 255, 255, 0.09)';
